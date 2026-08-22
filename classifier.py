@@ -1,161 +1,237 @@
-import sqlite3
 import numpy as np
-import pandas as pd
 import joblib
 
-from sklearn.model_selection import StratifiedKFold
+from rdkit import DataStructs
+from sklearn.model_selection import StratifiedKFold, GridSearchCV
 from sklearn.preprocessing import LabelEncoder
-from sklearn.metrics import accuracy_score, precision_recall_fscore_support
 from xgboost import XGBClassifier
 
-from utils import Utils
+from db import Database
+from utils import (
+    calculate_sparse_fingerprints,
+    load_or_build_fingerprint_vocabulary,
+    build_fingerprint_index,
+    vectorize_fingerprints_sparse,
+    to_rdkit_fingerprint,
+)
+
+MODEL_PATH = "ccsbase2_classifier.joblib"
+TRAIN_FINGERPRINTS_PATH = "ccsbase2_classifier_fingerprint_list.joblib"
+ENCODER_PATH = "ccsbase2_classifier_labelencoder.joblib"
+
+
+def _tag_predicted(values):
+    return np.array([f"{v} (predicted)" if v is not None else None for v in values], dtype=object)
+
 
 class SubclassClassifier:
 
-    def __init__(self, database_file, min_class_count, seed):
+    def __init__(self, database_file, seed, fp_vocab_file="ccsbase2_fp_vocab.joblib", min_subclass_count=30,
+                 novelty_threshold=0.7,
+                 n_estimators=(500,), max_depth=(8,), learning_rate=(0.05,), subsample=(0.9,), colsample_bytree=(0.9,),
+                 reg_lambda=(1,), gamma=(0,), min_child_weight=(1,)):
         self.database_file = database_file
-        self.min_class_count = min_class_count
         self.seed = seed
+        self.fp_vocab_file = fp_vocab_file
+        self.min_subclass_count = min_subclass_count
+        self.novelty_threshold = novelty_threshold
         self.model = None
         self.encoder = None
-        self.entropy_threshold = None
-    
-    def _build_model(self):
-        return XGBClassifier(
-            objective="multi:softprob",
-            n_estimators=500,
-            max_depth=8,
-            learning_rate=0.05,
-            subsample=0.9,
-            colsample_bytree=0.9,
-            tree_method="hist",
-            n_jobs=-1,
-            eval_metric="mlogloss",
-            random_state=self.seed, 
-        )
-    
-    def _macro_metrics(self, y_true, y_pred):
-        p, r, f1, _ = precision_recall_fscore_support(
-            y_true, y_pred, average="macro", zero_division=0
-        )
-        return float(p), float(r), float(f1)
+        self.fp_vocab = None
+        self.train_fingerprints = None
+        self.cv_metrics = None
+        self.proxy_ood_fingerprints = None
 
-    def _softmax_entropy(self, proba, eps=1e-12):
-        p = np.clip(proba, eps, 1.0)
-        return -np.sum(p * np.log(p), axis=1)
-    
+        self.param_grid = {
+            "n_estimators": n_estimators,
+            "max_depth": max_depth,
+            "learning_rate": learning_rate,
+            "subsample": subsample,
+            "colsample_bytree": colsample_bytree,
+            "reg_lambda": reg_lambda,
+            "gamma": gamma,
+            "min_child_weight": min_child_weight,
+        }
+
+        hierarchy = Database(database_file).read_df(
+            "SELECT DISTINCT subclass, class, superclass FROM master_clean "
+            "WHERE subclass NOT LIKE '%(predicted)' AND subclass IS NOT NULL"
+        )
+        self.subclass_to_class = dict(zip(hierarchy["subclass"], hierarchy["class"]))
+        self.subclass_to_superclass = dict(zip(hierarchy["subclass"], hierarchy["superclass"]))
+
     def fit(self):
-        conn = sqlite3.connect(self.database_file)
-        query = "SELECT smi, subclass FROM master_clean WHERE subclass NOT LIKE '%(predicted)' AND subclass IS NOT NULL"
-        data = pd.read_sql_query(query, conn)
-        conn.close()
-
+        db = Database(self.database_file)
+        data = db.read_df(
+            "SELECT smi, subclass FROM master_clean WHERE subclass NOT LIKE '%(predicted)' AND subclass IS NOT NULL"
+        )
+        data = data.drop_duplicates(subset=["smi"], keep="first")
         data["subclass"] = data["subclass"].astype(str)
-        class_counts = data["subclass"].value_counts()
-        rare_classes = set(class_counts[class_counts < self.min_class_count].index)
 
-        proxy_ood = data[data["subclass"].isin(rare_classes)].copy()
-        train_df = data[~data["subclass"].isin(rare_classes)].copy()
+        subclass_counts = data["subclass"].value_counts()
+        training_classes = subclass_counts[subclass_counts >= self.min_subclass_count].index
+        is_training_row = data["subclass"].isin(training_classes).to_numpy()
 
-        print(f"Rare-subclass rows held out: {len(proxy_ood)} (<{self.min_class_count}/subclass)")
-        print(f"Training rows: {len(train_df)} across {train_df['subclass'].nunique()} classes")
+        train_data = data[is_training_row]
+        proxy_ood_data = data[~is_training_row]
 
-        X_train = []
-        for _, row in train_df.iterrows():
-            features = Utils().calculate_classifier_descriptors(row['smi'])
-            X_train.append(features)
-        X_train = np.array(X_train)
-        
-        self.encoder = LabelEncoder()
-        y_train = self.encoder.fit_transform(train_df["subclass"].astype(str).values)
-
-        X_proxy_ood = []
-        for _, row in proxy_ood.iterrows():
-            features = Utils().calculate_classifier_descriptors(row['smi'])
-            X_proxy_ood.append(features)
-        X_proxy_ood = np.array(X_proxy_ood)
-        
-        kfold = StratifiedKFold(n_splits=5, shuffle=True, random_state=self.seed)
-        n_classes = len(self.encoder.classes_)
-
-        oof_proba = np.zeros((len(y_train), n_classes), dtype=np.float32)
-        fold_acc, fold_p, fold_r, fold_f1 = [], [], [], []
-
-        for fold, (train, test) in enumerate(kfold.split(X_train, y_train), 1):
-            model = self._build_model()
-            model.fit(X_train[train], y_train[train])
-
-            proba = model.predict_proba(X_train[test])
-            oof_proba[test] = proba
-            y_pred = np.argmax(proba, axis=1)
-
-            acc = accuracy_score(y_train[test], y_pred)
-            p, r, f1 = self._macro_metrics(y_train[test], y_pred)
-
-            fold_acc.append(acc)
-            fold_p.append(p)
-            fold_r.append(r)
-            fold_f1.append(f1)
-
-            print(f"Fold {fold} | acc={acc:.4f} | P={p:.4f} | R={r:.4f} | F1={f1:.4f}")
-        
         print(
-            "CV mean | "
-            f"acc={np.mean(fold_acc):.4f} | "
-            f"P={np.mean(fold_p):.4f} | "
-            f"R={np.mean(fold_r):.4f} | "
-            f"F1={np.mean(fold_f1):.4f}"
+            f"Training rows: {len(train_data)} across {train_data['subclass'].nunique()} classes "
+            f"(>= {self.min_subclass_count} members)"
+        )
+        print(
+            f"Proxy OOD rows: {len(proxy_ood_data)} across {proxy_ood_data['subclass'].nunique()} classes "
+            f"(< {self.min_subclass_count} members)"
         )
 
-        id_entropy = self._softmax_entropy(oof_proba)
-        target_false_reject = 0.02
-        self.entropy_threshold = float(np.quantile(id_entropy, 1.0 - target_false_reject))
-        print(f"Entropy threshold (reject ~{target_false_reject*100:.1f}% ID): {self.entropy_threshold:.6f}")
+        train_fps = calculate_sparse_fingerprints(train_data["smi"])
+        self.fp_vocab = load_or_build_fingerprint_vocabulary(self.database_file, self.fp_vocab_file)
+        fp_index = build_fingerprint_index(self.fp_vocab)
+        X_train = vectorize_fingerprints_sparse(train_fps, fp_index)
+        print(f"Fingerprint vocabulary: {len(self.fp_vocab)} substructures (loaded from {self.fp_vocab_file})")
 
-        self.model = self._build_model()
-        self.model.fit(X_train, y_train)
-        joblib.dump(self.model, "ccsbase2_classifier.joblib")
+        self.encoder = LabelEncoder()
+        y_train = self.encoder.fit_transform(train_data["subclass"].values)
 
-        if X_proxy_ood is not None and len(X_proxy_ood) > 0:
-            proxy_entropy = self._softmax_entropy(self.model.predict_proba(X_proxy_ood))
-            print(f"Proxy-OOD rejected: {(proxy_entropy > self.entropy_threshold).mean()*100:.1f}%")
-        
+        proxy_ood_fps = calculate_sparse_fingerprints(proxy_ood_data["smi"])
+        self.proxy_ood_fingerprints = [to_rdkit_fingerprint(fp) for fp in proxy_ood_fps]
+
+        # raw, non-vocabulary-restricted fingerprints -- the novelty gate needs to see rare
+        # substructures that vocabulary filtering would otherwise zero out
+        self.train_fingerprints = [to_rdkit_fingerprint(fp) for fp in train_fps]
+
+        n_folds = 5
+        n_candidates = int(np.prod([len(values) for values in self.param_grid.values()]))
+        print(
+            f"Running grid search over {list(self.param_grid.keys())} "
+            f"({n_candidates} candidates x {n_folds} folds = {n_candidates * n_folds} fits)"
+        )
+        search = GridSearchCV(
+            estimator=XGBClassifier(
+                objective="multi:softprob",
+                tree_method="hist",
+                n_jobs=-1,
+                eval_metric="mlogloss",
+                random_state=self.seed,
+            ),
+            param_grid=self.param_grid,
+            cv=StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=self.seed),
+            scoring={
+                "accuracy": "accuracy",
+                "precision_macro": "precision_macro",
+                "recall_macro": "recall_macro",
+                "f1_macro": "f1_macro",
+                "logloss": "neg_log_loss",
+            },
+            refit="logloss",
+            n_jobs=1,
+            verbose=3,
+        )
+        search.fit(X_train, y_train)
+
+        best_index = search.best_index_
+        cv_results = search.cv_results_
+        self.cv_metrics = {
+            key: (
+                round(cv_results[f"mean_test_{key}"][best_index] * (-1 if key == "logloss" else 1), 4),
+                round(cv_results[f"std_test_{key}"][best_index], 4),
+            )
+            for key in ("accuracy", "precision_macro", "recall_macro", "f1_macro", "logloss")
+        }
+        print(f"Best params: {search.best_params_}")
+        print(f"CV metrics (winning candidate, mean ± std across folds): {self.cv_metrics}")
+
+        self.model = search.best_estimator_
+
+        joblib.dump(self.model, MODEL_PATH)
+        joblib.dump(self.train_fingerprints, TRAIN_FINGERPRINTS_PATH)
+        joblib.dump(self.encoder, ENCODER_PATH)
+
+    def eval(self):
+        if len(self.proxy_ood_fingerprints) == 0:
+            print("No proxy OOD rows to evaluate.")
+            return
+
+        nn_similarity = np.array([
+            max(DataStructs.BulkTanimotoSimilarity(fp, self.train_fingerprints))
+            for fp in self.proxy_ood_fingerprints
+        ])
+        is_novel = nn_similarity < self.novelty_threshold
+        print(
+            f"Proxy OOD set: {len(self.proxy_ood_fingerprints)} molecules from classes never included in training "
+            f"(< {self.min_subclass_count} members)"
+        )
+        print(f"Flagged as novel by the gate: {is_novel.sum()} ({is_novel.mean() * 100:.1f}%)")
+
     def predict(self):
-        print ("Starting Inference")
+        print("Starting Inference")
 
-        conn = sqlite3.connect(self.database_file)
-        query = "SELECT id, smi FROM master_clean WHERE subclass LIKE '%(predicted)' OR subclass IS NULL"
-        data = pd.read_sql_query(query, conn)
+        model = joblib.load(MODEL_PATH)
+        fp_vocab = joblib.load(self.fp_vocab_file)
+        train_fingerprints = joblib.load(TRAIN_FINGERPRINTS_PATH)
+        encoder = joblib.load(ENCODER_PATH)
+
+        db = Database(self.database_file)
+        data = db.read_df(
+            "SELECT id, smi, class, superclass FROM master_clean "
+            "WHERE subclass LIKE '%(predicted)' OR subclass IS NULL"
+        )
 
         if len(data) == 0:
-            conn.close()
             print("No unlabeled rows.")
             return
 
+        fp_index = build_fingerprint_index(fp_vocab)
+        fps = calculate_sparse_fingerprints(data["smi"])
+        X_test = vectorize_fingerprints_sparse(fps, fp_index)
 
-        X_test, keep_ids = [], []
-        for _, row in data.iterrows():
-            features = Utils().calculate_classifier_descriptors(row['smi'])
-            X_test.append(features)
-            keep_ids.append(int(row["id"]))
-        X_test = np.array(X_test, dtype=np.float32)
+        nn_similarity = np.array([
+            max(DataStructs.BulkTanimotoSimilarity(to_rdkit_fingerprint(fp), train_fingerprints))
+            for fp in fps
+        ])
+        is_novel = nn_similarity < self.novelty_threshold
 
-        proba = self.model.predict_proba(X_test)
-        entropy = self._softmax_entropy(proba)
+        proba = model.predict_proba(X_test)
         pred_idx = np.argmax(proba, axis=1)
-        pred_class = self.encoder.inverse_transform(pred_idx)
+        pred_class = encoder.inverse_transform(pred_idx)
 
-        proba_unl = self.model.predict_proba(X_test)
-        pred_idx = np.argmax(proba_unl, axis=1)
-        pred_class = self.encoder.inverse_transform(pred_idx)
+        predicted_subclass = np.where(is_novel, None, pred_class)
+        looked_up_class = np.array([self.subclass_to_class.get(c) for c in predicted_subclass], dtype=object)
+        looked_up_superclass = np.array([self.subclass_to_superclass.get(c) for c in predicted_subclass], dtype=object)
 
-        is_ood = entropy > self.entropy_threshold
-        predicted_class = np.where(is_ood, "NONE", pred_class)
-        predicted_class = np.array([f"{c} (predicted)" for c in predicted_class], dtype=object)
+        predicted_subclass = _tag_predicted(predicted_subclass)
+        looked_up_class = _tag_predicted(looked_up_class)
+        looked_up_superclass = _tag_predicted(looked_up_superclass)
 
-        updates = [(predicted_class[i], keep_ids[i]) for i in range(len(keep_ids))]
-        conn.executemany("UPDATE master_clean SET subclass = ? WHERE id = ?", updates)
-        conn.commit()
-        conn.close()
+        class_is_stale = data["class"].isna() | data["class"].str.contains(r" \(predicted\)$", regex=True, na=False)
+        superclass_is_stale = (
+            data["superclass"].isna() | data["superclass"].str.contains(r" \(predicted\)$", regex=True, na=False)
+        )
+        final_class = np.where(class_is_stale, looked_up_class, data["class"])
+        final_superclass = np.where(superclass_is_stale, looked_up_superclass, data["superclass"])
 
-        print(f"Updated {len(updates)} rows in master_clean.subclass")
+        updates = list(zip(predicted_subclass, final_class, final_superclass, data["id"].astype(int)))
+        db.write_many(
+            "UPDATE master_clean SET subclass = ?, class = ?, superclass = ? WHERE id = ?", updates
+        )
+
+        print(f"Updated {len(updates)} rows in master_clean.subclass/class/superclass")
+        print(f"  Flagged NONE via novelty gate: {is_novel.sum()}")
+
+
+classifier = SubclassClassifier(
+    "CCSMLDatabase.db", seed=26, fp_vocab_file="ccsbase2_fp_vocab.joblib",
+    min_subclass_count=30, novelty_threshold=0.7,
+    n_estimators=[5000, 5500, 6000],
+    max_depth=[8, 9],
+    learning_rate=[0.03, 0.05],
+    subsample=[0.9],
+    colsample_bytree=[0.9],
+    reg_lambda=[30],
+    gamma=[1],
+    min_child_weight=[5],
+)
+
+classifier.fit()
+classifier.eval()
+classifier.predict()

@@ -3,7 +3,10 @@
 /__pycache__
 # Bulky ML artifacts — ignore only at repo root so you can commit copies under
 # fingerprint_explorer/ (or elsewhere) for Streamlit / sharing without git add -f.
-/ccsbase2.joblib
+
 /ccsbase2_classifier.joblib
-/ccsbase2.json
-/CCSMLDatabase.db
+/ccsbase2_fp_vocab.joblib
+/ccsbase2_classifier_labelencoder.joblib
+/ccsbase2_classifier_fingerprint_list.joblib
+/ccsbase2_adduct_list.joblib
+/ccsbase2.joblib

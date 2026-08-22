@@ -1,177 +1,163 @@
+import time
+
 import pandas as pd
 import numpy as np
 import joblib
-import sqlite3
 
+from rdkit import Chem
+from rdkit.Chem import rdMolDescriptors
 from xgboost import XGBRegressor
-from sklearn.model_selection import KFold
-from sklearn.metrics import mean_absolute_error, median_absolute_error, root_mean_squared_error, r2_score
+from sklearn.model_selection import KFold, GridSearchCV
+from sklearn.metrics import make_scorer
 
-from utils import Utils
-from metrics import Metrics
+from constants import ADDUCT_OFFSETS, ADDUCT_STANDARDIZATION
+from db import Database
+from utils import (
+    train_test_split_custom,
+    featurize_ccs_dataset,
+    calculate_base_features,
+    calculate_sparse_fingerprint,
+    load_or_build_fingerprint_vocabulary,
+    build_fingerprint_index,
+    build_feature_matrix_sparse,
+)
+from metrics import (
+    compute_adduct_metrics,
+    compute_ccs_metrics,
+    mean_relative_error,
+    median_relative_error,
+    peak_memory_usage_mb,
+)
+
+MODEL_PATH = "ccsbase2.joblib"
+ADDUCTS_PATH = "ccsbase2_adduct_list.joblib"
+
 
 class CCSBase2:
-    
-    def __init__(self, database_file, train_filename, test_filename, seed=None, use_metlin=True, subclass_frequency_threshold=None):
+
+    def __init__(self, database_file="CCSMLDatabase.db",
+                 n_estimators=(6000,), max_depth=(10,),
+                 learning_rate=(0.03,), subsample=(0.9,), colsample_bytree=(0.9,), reg_lambda=(30,),
+                 min_child_weight=(5,), gamma=(1,),
+                 seed=26, use_metlin=True, fp_vocab_file="ccsbase2_fp_vocab.joblib"):
         self.database_file = database_file
-        self.train_file = train_filename
-        self.test_file = test_filename
         self.use_metlin = use_metlin
-        self.subclass_frequency_threshold = subclass_frequency_threshold
+        self.seed = seed
         self.model = None
         self.cv_metrics = None
-        self.metrics = Metrics()
-        self.utils = Utils()
-        self.seed = 26 if seed is None else seed
+        self.fp_vocab_file = fp_vocab_file
+        self.fp_vocab = None
 
-        conn = sqlite3.connect(database_file)
-        query = "SELECT adduct FROM master_clean GROUP BY adduct HAVING COUNT(*) >= 100 ORDER BY adduct"
-        adducts = sorted(pd.read_sql_query(query, conn).to_numpy().tolist())
-        self.adducts = [adduct[0] for adduct in adducts]
+        self.param_grid = {
+            "n_estimators": n_estimators,
+            "max_depth": max_depth,
+            "learning_rate": learning_rate,
+            "subsample": subsample,
+            "colsample_bytree": colsample_bytree,
+            "reg_lambda": reg_lambda,
+            "min_child_weight": min_child_weight,
+            "gamma": gamma,
+        }
 
-        self.utils.train_test_split_custom (
+        adducts_query = "SELECT adduct FROM master_clean GROUP BY adduct HAVING COUNT(*) >= 50 ORDER BY adduct"
+        self.adducts = sorted(row[0] for row in Database(database_file).read(adducts_query))
+
+        train_test_split_custom(
             database_file=self.database_file,
-            train_csv_path=self.train_file,
-            test_csv_path=self.test_file,
             test_size=0.2,
             random_state=self.seed,
             use_metlin=use_metlin,
-            subclass_frequency_threshold=subclass_frequency_threshold
         )
-    
+
     def fit(self):
-        X_list, y_list = [], []
-        for _, row in pd.read_csv(self.train_file).iterrows():
-            feat_values = self.utils.calculate_descriptors(
-                row["smi"], row["mass"], row["z"], self.adducts, row["adduct"]
-            )
-            if feat_values is not None:
-                X_list.append(feat_values)
-                y_list.append(row["ccs"])
+        train_df = pd.read_csv("train_data.csv")
+        base_features, fp_dicts, y, _ = featurize_ccs_dataset(train_df, self.adducts)
 
-        X = np.array(X_list, dtype=float)
-        y = np.array(y_list, dtype=float)
+        self.fp_vocab = load_or_build_fingerprint_vocabulary(self.database_file, self.fp_vocab_file)
+        fp_index = build_fingerprint_index(self.fp_vocab)
+        X = build_feature_matrix_sparse(base_features, fp_dicts, fp_index)
 
-        params = dict(
+        print(f"Fingerprint vocabulary: {len(self.fp_vocab)} substructures (loaded from {self.fp_vocab_file})")
+
+        base_estimator = XGBRegressor(
             objective="reg:squarederror",
-            n_estimators=6000,
-            max_depth=10,
-            learning_rate=0.03,
-            subsample=0.9,
-            colsample_bytree=0.9,
-            reg_lambda=30,
-            min_child_weight=5,
-            gamma=1,
             n_jobs=-1,
             tree_method="hist",
             verbosity=1,
+            random_state=self.seed,
         )
 
-        # -------- 5-fold CV --------
-        cv = KFold(n_splits=5, shuffle=True, random_state=self.seed)
-
-        fold_metrics = []
-        for fold, (tr_idx, te_idx) in enumerate(cv.split(X), start=1):
-            model = XGBRegressor(**params)
-            model.fit(X[tr_idx], y[tr_idx])
-
-            y_pred = model.predict(X[te_idx])
-            y_true = y[te_idx]
-
-            abs_err = np.abs(y_true - y_pred)
-            mae_test = float(abs_err.mean())
-            mdae_test = float(np.median(abs_err))
-            rmse_test = float(np.sqrt(np.mean((y_true - y_pred) ** 2)))
-
-            rel_err = abs_err / y_true * 100  # assumes y_true != 0
-            mre_test = float(rel_err.mean())
-            mdre_test = float(np.median(rel_err))
-
-            ss_res = float(np.sum((y_true - y_pred) ** 2))
-            ss_tot = float(np.sum((y_true - np.mean(y_true)) ** 2))
-            r2 = float(1 - ss_res / ss_tot) if ss_tot != 0 else float("nan")
-
-            print(f"\nFold {fold}")
-            print("MAE:", round(mae_test, 4))
-            print("MDAE:", round(mdae_test, 4))
-            print("RMSE:", round(rmse_test, 4))
-            print("MRE (%):", round(mre_test, 4))
-            print("MDRE (%):", round(mdre_test, 4))
-            print("R2:", round(r2, 4))
-
-            fold_metrics.append([mae_test, mdae_test, rmse_test, mre_test, mdre_test, r2])
-
-        fold_metrics = np.array(fold_metrics, dtype=float)
-        mean_metrics = np.nanmean(fold_metrics, axis=0)
-        std_metrics = np.nanstd(fold_metrics, axis=0)
-
-        print("\n=== 5-Fold CV (mean ± std) ===")
-        print("MAE:",  round(mean_metrics[0], 4), "±", round(std_metrics[0], 4))
-        print("MDAE:", round(mean_metrics[1], 4), "±", round(std_metrics[1], 4))
-        print("RMSE:", round(mean_metrics[2], 4), "±", round(std_metrics[2], 4))
-        print("MRE (%):",  round(mean_metrics[3], 4), "±", round(std_metrics[3], 4))
-        print("MDRE (%):", round(mean_metrics[4], 4), "±", round(std_metrics[4], 4))
-        print("R2:",   round(mean_metrics[5], 4), "±", round(std_metrics[5], 4))
-
-        self.cv_metrics = {
-            "mae": (round(mean_metrics[0], 4), round(std_metrics[0], 4)),
-            "mdae": (round(mean_metrics[1], 4), round(std_metrics[1], 4)),
-            "rmse": (round(mean_metrics[2], 4), round(std_metrics[2], 4)),
-            "mre_pct": (round(mean_metrics[3], 4), round(std_metrics[3], 4)),
-            "mdre_pct": (round(mean_metrics[4], 4), round(std_metrics[4], 4)),
-            "r2": (round(mean_metrics[5], 4), round(std_metrics[5], 4)),
+        scoring = {
+            "mae": "neg_mean_absolute_error",
+            "mdae": "neg_median_absolute_error",
+            "rmse": "neg_root_mean_squared_error",
+            "mre_pct": make_scorer(mean_relative_error, greater_is_better=False),
+            "mdre_pct": make_scorer(median_relative_error, greater_is_better=False),
+            "r2": "r2",
         }
 
-        self.model = XGBRegressor(**params)
-        self.model.fit(X, y)
-        joblib.dump(self.model, "ccsbase2.joblib")
+        n_folds = 5
+        n_candidates = int(np.prod([len(values) for values in self.param_grid.values()]))
+        print(
+            f"Running grid search over {list(self.param_grid.keys())} "
+            f"({n_candidates} candidates x {n_folds} folds = {n_candidates * n_folds} fits)"
+        )
 
-    def predict(self):
-        print("Starting Prediction on Test Set")
+        search = GridSearchCV(
+            estimator=base_estimator,
+            param_grid=self.param_grid,
+            cv=KFold(n_splits=n_folds, shuffle=True, random_state=self.seed),
+            scoring=scoring,
+            refit="rmse",
+            n_jobs=1,
+            verbose=3,
+        )
 
-        def mean_relative_error(y_true, y_pred, eps=1e-12):
-            y_true = np.asarray(y_true)
-            y_pred = np.asarray(y_pred)
-            rel_err = np.abs(y_pred - y_true) / np.maximum(np.abs(y_true), eps)
-            return float(np.mean(rel_err)) * 100
-        
-        def median_relative_error(y_true, y_pred, eps=1e-12):
-            y_true = np.asarray(y_true)
-            y_pred = np.asarray(y_pred)
-            rel_err = np.abs(y_pred - y_true) / np.maximum(np.abs(y_true), eps)
-            return float(np.median(rel_err)) * 100
-        
-        X_list = []
-        y_list = []
-        metadata = []
-        for _, row in pd.read_csv(self.test_file).iterrows():
-            feat_values = self.utils.calculate_descriptors(row['smi'], row['mass'], row['z'], self.adducts, row['adduct'])
-            if feat_values is not None:
-                X_list.append(feat_values)
-                y_list.append(row['ccs'])
-                metadata.append([row["tag"], row["subclass"], row["adduct"], row["name"], row["smi"], row["z"]])
+        search_start = time.perf_counter()
+        search.fit(X, y)
+        search_time = time.perf_counter() - search_start
 
-        X_test = np.asarray(X_list)
-        y_test = np.asarray(y_list)
+        print(f"Grid search complete in {search_time:.2f}s | best params: {search.best_params_}")
+
+        best_index = search.best_index_
+        cv_results = search.cv_results_
+        negated_metrics = {"mae", "mdae", "rmse", "mre_pct", "mdre_pct"}
+        self.cv_metrics = {
+            key: (
+                round(cv_results[f"mean_test_{key}"][best_index] * (-1 if key in negated_metrics else 1), 4),
+                round(cv_results[f"std_test_{key}"][best_index], 4),
+            )
+            for key in ("mae", "mdae", "rmse", "mre_pct", "mdre_pct", "r2")
+        }
+        print(f"CV metrics (winning candidate, mean ± std across folds): {self.cv_metrics}")
+
+        self.model = search.best_estimator_
+
+        joblib.dump(self.model, MODEL_PATH)
+        joblib.dump(self.adducts, ADDUCTS_PATH)
+
+        print(f"Trained on {X.shape[0]} rows | Peak memory usage: {peak_memory_usage_mb():.1f} MB")
+
+    def eval(self):
+        print("Starting Evaluation on Test Set")
+
+        test_df = pd.read_csv("test_data.csv")
+        base_features, fp_dicts, y_test, metadata = featurize_ccs_dataset(test_df, self.adducts)
+
+        fp_index = build_fingerprint_index(self.fp_vocab)
+        X_test = build_feature_matrix_sparse(base_features, fp_dicts, fp_index)
+
+        predict_start = time.perf_counter()
         y_pred_test = self.model.predict(X_test)
+        predict_time = time.perf_counter() - predict_start
 
-        mae_test = mean_absolute_error(y_test, y_pred_test)
-        mdae_test = median_absolute_error(y_test, y_pred_test)
-        r2 = r2_score(y_test, y_pred_test)
-        rmse_test = root_mean_squared_error(y_test, y_pred_test)
-        mre_test = mean_relative_error(y_test, y_pred_test)
-        mdre_test = median_relative_error(y_test, y_pred_test)
+        compute_ccs_metrics(y_test, y_pred_test, label="Test metrics")
+        print(
+            f"\nInference time: {predict_time:.4f}s for {X_test.shape[0]} rows "
+            f"({predict_time / max(X_test.shape[0], 1) * 1000:.3f} ms/row) | "
+            f"Peak memory usage: {peak_memory_usage_mb():.1f} MB"
+        )
 
-        print("\n=== Test metrics ===")
-        print("MAE:", round(mae_test, 4))
-        print("MDAE:", round(mdae_test, 4))
-        print("RMSE:", round(rmse_test, 4))
-        print("MRE (%):", round(mre_test, 4))
-        print("MDRE (%):", round(mdre_test, 4))
-        print("R2:", round(r2, 4))
-
-
-        # === Save predictions ===
         df_out = pd.DataFrame({
             "Tag": [m[0] for m in metadata],
             "Subclass": [m[1] for m in metadata],
@@ -180,8 +166,95 @@ class CCSBase2:
             "SMILES": [m[4] for m in metadata],
             "Charge": [m[5] for m in metadata],
             "CCS_True": y_test,
-            "CCS_Pred": y_pred_test
+            "CCS_Pred": y_pred_test,
         })
         df_out.to_csv("testset_predictions.csv", index=False)
 
-        self.metrics.generate_metrics_table("testset_predictions.csv", self.cv_metrics)
+        compute_adduct_metrics(df_out, output_csv="adduct_metrics.csv")
+
+    def predict(self, input_csv: str, ccs_ground_truth_col=None):
+        """Deployed-model inference on an arbitrary CSV (columns: smi, adduct) -- loads from joblib artifacts."""
+        print("Starting Inference")
+
+        model = joblib.load(MODEL_PATH)
+        fp_vocab = joblib.load(self.fp_vocab_file)
+        adducts = joblib.load(ADDUCTS_PATH)
+        fp_index = build_fingerprint_index(fp_vocab)
+
+        df = pd.read_csv(input_csv)
+        required_columns = ["smi", "adduct"]
+        missing_columns = [c for c in required_columns if c not in df.columns]
+        if missing_columns:
+            raise ValueError(f"Missing required columns in {input_csv}: {missing_columns}")
+        if ccs_ground_truth_col is not None and ccs_ground_truth_col not in df.columns:
+            raise ValueError(f"Ground truth column '{ccs_ground_truth_col}' not found in {input_csv}")
+
+        base_features, fp_dicts, valid_idx = [], [], []
+        for i, row in df.iterrows():
+            smi, adduct = str(row["smi"]), str(row["adduct"])
+            adduct = ADDUCT_STANDARDIZATION.get(adduct, adduct)
+
+            if adduct not in ADDUCT_OFFSETS:
+                print(f"Skipping row {i}: adduct '{adduct}' not supported. See constants.py for supported adducts.")
+                continue
+            mol = Chem.MolFromSmiles(smi)
+            if mol is None:
+                print(f"Skipping row {i}: invalid SMILES '{smi}'")
+                continue
+
+            neutral_mass = rdMolDescriptors.CalcExactMolWt(Chem.AddHs(mol))
+            ion_mass = neutral_mass + ADDUCT_OFFSETS[adduct]
+            base_features.append(calculate_base_features(smi, ion_mass, adducts, adduct))
+            fp_dicts.append(calculate_sparse_fingerprint(smi))
+            valid_idx.append(i)
+
+        if not base_features:
+            raise RuntimeError("No rows could be featurized. Check SMILES/adduct values.")
+
+        X = build_feature_matrix_sparse(base_features, fp_dicts, fp_index)
+
+        predict_start = time.perf_counter()
+        predictions = model.predict(X)
+        predict_time = time.perf_counter() - predict_start
+
+        output_csv = input_csv[:-4] + "_predictions.csv"
+        df["ccs_pred"] = np.nan
+        df.loc[valid_idx, "ccs_pred"] = predictions
+        df.to_csv(output_csv, index=False)
+
+        print(f"Wrote: {output_csv}")
+        print(f"Predicted rows: {len(valid_idx)} / {len(df)}")
+        if len(valid_idx) != len(df):
+            print("Some rows were skipped because of unsupported adducts or invalid SMILES (ccs_pred = NaN).")
+        print(
+            f"Inference time: {predict_time:.4f}s for {X.shape[0]} rows "
+            f"({predict_time / max(X.shape[0], 1) * 1000:.3f} ms/row)"
+        )
+
+        if ccs_ground_truth_col is not None:
+            scored = df.loc[valid_idx, ["ccs_pred", ccs_ground_truth_col]].apply(pd.to_numeric, errors="coerce").dropna()
+            if len(scored) == 0:
+                print(f"\nNo rows with usable ground truth in '{ccs_ground_truth_col}' -- skipping metrics.")
+            else:
+                compute_ccs_metrics(
+                    scored[ccs_ground_truth_col], scored["ccs_pred"],
+                    label=f"Metrics vs '{ccs_ground_truth_col}'",
+                )
+
+
+ccs_model = CCSBase2("CCSMLDatabase.db",
+                    n_estimators=[6000, 7000, 8000, 10000, 12000, 14000, 20000],
+                    max_depth=[8, 10, 12, 13, 15],
+                    learning_rate=[0.01, 0.02, 0.03],
+                    subsample=[0.9],
+                    colsample_bytree=[0.5, 0.9],
+                    reg_lambda=[30],
+                    min_child_weight=[1],
+                    gamma=[1],
+                    seed=26,
+                    use_metlin=True,
+                    fp_vocab_file="ccsbase2_fp_vocab.joblib"
+                )
+ccs_model.fit()
+ccs_model.eval()
+ccs_model.predict("./datasets/ood_testset.csv", "ccs")

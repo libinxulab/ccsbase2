@@ -1,276 +1,251 @@
-import sqlite3
+import os
+
 import pandas as pd
 import numpy as np
-from sklearn.model_selection import train_test_split as sk_train_test_split
-
-from rdkit import Chem
+import joblib
+import scipy.sparse as sp
 
 from rdkit import Chem, DataStructs
-from rdkit.Chem import rdMolDescriptors, rdFingerprintGenerator, AllChem
+from rdkit.Chem import rdMolDescriptors, rdFingerprintGenerator
+from rdkit.Chem.SaltRemover import SaltRemover
 
-class Utils:
-    # ============= CCS Prediction ==============
-    def train_test_split_custom(self,
-        database_file,
-        train_csv_path,
-        test_csv_path,
-        test_size=0.2,
-        random_state=26,
-        use_metlin=True,
-        subclass_frequency_threshold=None
-    ):
-        conn = sqlite3.connect(database_file)
-        query = "SELECT smi, mass, z, ccs, name, subclass, adduct, tag FROM master_clean WHERE ABS(z) = 1 AND subclass != 'NONE (predicted)'"
-        if not use_metlin:
-            query += " AND tag != 'METLIN'"
-
-        df = pd.read_sql_query(query, conn)
-        conn.close()
-
-        # Remove the (predicted) tag from predicted classes 
-        df["subclass"] = df["subclass"].str.replace(r" \(predicted\)$", "", regex=True)
-
-        df["count"] = df.groupby(["subclass", "adduct"])["subclass"].transform("count")
-        df_split = df
-        if subclass_frequency_threshold:
-            df_split = df[df['count'] >= subclass_frequency_threshold]
-
-        train_parts = []
-        test_parts = []
-
-        for (_, _), group_df in df_split.groupby(["subclass", "adduct"]):
-            group_df = group_df.copy()
-            if len(group_df) < 2:
-                train_parts.append(group_df)
-                continue
-
-            y = group_df["ccs"].values
-            stratify_labels = None
-
-            y_arr = y.astype(float)
-            stratify_labels = (y_arr // 10).astype(int)
-            vc = pd.Series(stratify_labels).value_counts()
-            if vc.min() < 2:
-                stratify_labels = None
-            else:
-                n_samples = len(y_arr)
-                n_test = int(np.ceil(test_size * n_samples))
-                n_classes = vc.size
-                if n_test < n_classes:
-                    stratify_labels = None
-
-            group_train, group_test = sk_train_test_split(
-                group_df,
-                test_size=test_size,
-                random_state=random_state,
-                stratify=stratify_labels,
-            )
-
-            train_parts.append(group_train)
-            test_parts.append(group_test)
-
-        if train_parts:
-            train_df = pd.concat(train_parts, ignore_index=True)
-        else:
-            train_df = pd.DataFrame(columns=df.columns)
-
-        if test_parts:
-            test_df = pd.concat(test_parts, ignore_index=True)
-        else:
-            test_df = pd.DataFrame(columns=df.columns)
-
-        if "count" in train_df.columns:
-            train_df = train_df.drop(columns=["count"])
-        if "count" in test_df.columns:
-            test_df = test_df.drop(columns=["count"])
-
-        train_df.to_csv(train_csv_path, index=False)
-        test_df.to_csv(test_csv_path, index=False)
-
-        print(len(train_df), "train rows")
-        print(len(test_df), "test rows")
-
-    def calculate_descriptors(self, smiles: str, ion_mass: float, charge: int, adducts: list, adduct: str):
-        """
-        Calculate molecular descriptors for CCS prediction.
-
-        Parameters
-        ----------
-        smiles : str
-            SMILES string of the molecule.
-        ion_mass : float
-            Observed ion mass (m/z * charge).
-        charge : int
-            Ion charge state (z).
-        adducts : list
-            List of known adduct types (sorted, with count >= 100 in training data).
-        adduct : str
-            Adduct type for this molecule.
-
-        Returns
-        -------
-        np.ndarray
-            Feature vector with the following structure:
-
-            Index       | Feature Name      | Description
-            ------------|-------------------|------------------------------------------
-            0           | MolecularWeight   | Exact molecular weight (RDKit CalcExactMolWt)
-            1           | AdductMass        | ion_mass - MolecularWeight
-            2           | Charge            | Ion charge state (z)
-            3           | LabuteASA         | Labute accessible surface area
-            4 to 4+N    | Adduct_<name>     | One-hot encoding for each adduct in list (N = len(adducts))
-            4+N         | Adduct_Other      | One-hot flag for unknown adducts
-            4+N+1 to end| MorganFP_0..1023  | Morgan count fingerprint (radius=2, 1024 bits, with chirality)
-
-            Total length: 4 + len(adducts) + 1 + 1024
-        """
-        mol = Chem.MolFromSmiles(smiles)
-        mol = Chem.AddHs(mol)
-
-        feature_values = []
-
-        molecular_weight = rdMolDescriptors.CalcExactMolWt(mol)
-        feature_values.append(molecular_weight)
-        feature_values.append(ion_mass - molecular_weight)   # AdductMass
-        feature_values.append(charge)
-        feature_values.append(rdMolDescriptors.CalcLabuteASA(mol))
-        
-        ohe_adduct = [0] * (len(adducts) + 1)
-        ohe_index = len(adducts)
-        if adduct in adducts:
-            ohe_index = adducts.index(adduct)
-        ohe_adduct[ohe_index] = 1
-
-        feature_values.extend(ohe_adduct)
-
-        # Morgan count fingerprint
-        morgan_count_fpgen = rdFingerprintGenerator.GetMorganGenerator(
-            radius=2, fpSize=1024, includeChirality=True, countSimulation=True
-        )
-        count_fp = morgan_count_fpgen.GetCountFingerprint(mol)
-        arr = np.zeros((count_fp.GetLength(),), dtype=int)
-        DataStructs.ConvertToNumpyArray(count_fp, arr)
-        feature_values.extend(arr.tolist())
-
-        return np.array(feature_values)
-    
-    # NOT USED
-    def calculate_3d_descriptors(self, smiles: str, ion_mass: float, charge: int, database_file: str):
-        conn = sqlite3.connect(database_file)
-        cur = conn.cursor()
-
-        molblob = cur.execute("SELECT mol_blob FROM conformers WHERE smi = ?", (smiles,)).fetchone()
-
-        if not molblob:
-            return None
-        
-        # Rehydrate RDKit molecule (includes conformer)
-        mol = Chem.Mol(molblob[0])
-
-        # Ensure we actually have a conformer
-        if mol.GetNumConformers() == 0:
-            return None
-
-        feature_values = []
-
-        mw = rdMolDescriptors.CalcExactMolWt(mol)
-        feature_values.append(mw)                          # MolecularWeight
-        feature_values.append(ion_mass - mw)               # AdductMass
-        feature_values.append(charge)                      # Charge
-
-        dclv = rdMolDescriptors.DoubleCubicLatticeVolume(mol)
-        feature_values.append(dclv.GetVDWVolume())
-        feature_values.append(dclv.GetSurfaceArea())
-
-        feature_values.append(rdMolDescriptors.CalcLabuteASA(mol))
-
-        # Morgan count fingerprint
-        morgan_count_fpgen = rdFingerprintGenerator.GetMorganGenerator(
-            radius=2, fpSize=1024, includeChirality=True, countSimulation=True
-        )
-        count_fp = morgan_count_fpgen.GetCountFingerprint(mol)
-        arr = np.zeros((count_fp.GetLength(),), dtype=int)
-        DataStructs.ConvertToNumpyArray(count_fp, arr)
-        feature_values.extend(arr.tolist())
-
-        return np.array(feature_values)
-    
-    # =========== 3D Conformers =============
-
-    def calculate_conformers(self, database_file: str, smiles: list):
-        conn = sqlite3.connect(database_file)
-        cur = conn.cursor()
-
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS conformers (
-                smi TEXT PRIMARY KEY,
-                mol_blob BLOB NOT NULL
-            )
-        """)
-
-        count = 0
-        for smi in smiles:
-            base = Chem.MolFromSmiles(smi)
-            if base is None:
-                continue
-
-            mol = Chem.AddHs(base)
-
-            params = AllChem.ETKDGv3()
-            params.randomSeed = 26
-            conf_ids = list(AllChem.EmbedMultipleConfs(mol, numConfs=50, params=params))
-            if not conf_ids:
-                continue
-
-            results = AllChem.MMFFOptimizeMoleculeConfs(mol, maxIters=500)
-
-            energies = [
-                (cid, res[1])
-                for cid, res in zip(conf_ids, results)
-                if res[0] == 0  # strict success only
-            ]
-            if not energies:
-                continue
-
-            best_conf_id, best_energy = min(energies, key=lambda x: x[1])
-
-            # Copy molecule first so original conformers remain valid
-            best_mol = Chem.Mol(mol)
-
-            # Deep-copy the conformer from the original molecule
-            best_conf = Chem.Conformer(mol.GetConformer(best_conf_id))
-
-            # Keep only that conformer on best_mol
-            best_mol.RemoveAllConformers()
-            best_mol.AddConformer(best_conf, assignId=True)  # confId becomes 0
-
-            mol_blob = best_mol.ToBinary()
-
-            cur.execute(
-                "INSERT INTO conformers (smi, mol_blob) VALUES (?, ?)",
-                (smi, sqlite3.Binary(mol_blob))
-            )
-
-            count += 1
-            if count % 100 == 0:
-                conn.commit()
+from db import Database
 
 
-        conn.commit()
-        conn.close()
-            
-    # =========== Classifier ============
+# ============ Train / Test Splitting ============
 
-    def calculate_classifier_descriptors(self, smiles: str):
-        mol = Chem.MolFromSmiles(smiles)
-        mol = Chem.AddHs(mol)
+def _split_subclass_by_adduct_distribution(subclass_df, test_size, rng):
+    count_matrix = subclass_df.groupby(["smi", "adduct"]).size().unstack(fill_value=0)
 
-        morgan_count_fpgen = rdFingerprintGenerator.GetMorganGenerator(
-            radius=2, fpSize=1024, includeChirality=True, countSimulation=True
-        )
+    smi_order = count_matrix.index.to_numpy().copy()
+    rng.shuffle(smi_order)
+    count_matrix = count_matrix.loc[smi_order]
 
-        count_fp = morgan_count_fpgen.GetCountFingerprint(mol)
-        arr = np.zeros((count_fp.GetLength(),), dtype=int)
-        DataStructs.ConvertToNumpyArray(count_fp, arr)
+    adducts = count_matrix.columns.to_numpy()
+    group_adduct_counts = count_matrix.to_numpy(dtype=float)
+    group_sizes = group_adduct_counts.sum(axis=1)
 
-        return arr.astype(np.float32)
+    target_props = subclass_df["adduct"].value_counts(normalize=True).reindex(adducts, fill_value=0).to_numpy()
+    target_test_rows = round(test_size * len(subclass_df))
+
+    n_groups = group_adduct_counts.shape[0]
+    remaining_mask = np.ones(n_groups, dtype=bool)
+    test_selected = np.zeros(n_groups, dtype=bool)
+    test_adduct_counts = np.zeros(len(adducts))
+    test_row_count = 0
+
+    while remaining_mask.sum() > 1 and test_row_count < target_test_rows:
+        remaining_idx = np.nonzero(remaining_mask)[0]
+        candidate_combined = test_adduct_counts[None, :] + group_adduct_counts[remaining_idx]
+        candidate_props = candidate_combined / candidate_combined.sum(axis=1, keepdims=True)
+        distances = np.abs(candidate_props - target_props[None, :]).sum(axis=1)
+
+        chosen_idx = remaining_idx[np.argmin(distances)]
+        test_adduct_counts += group_adduct_counts[chosen_idx]
+        test_row_count += group_sizes[chosen_idx]
+        test_selected[chosen_idx] = True
+        remaining_mask[chosen_idx] = False
+
+    groups_by_smi = dict(tuple(subclass_df.groupby("smi")))
+    train_groups = [groups_by_smi[smi_order[i]] for i in range(n_groups) if not test_selected[i]]
+    test_groups = [groups_by_smi[smi_order[i]] for i in range(n_groups) if test_selected[i]]
+
+    return train_groups, test_groups
+
+
+def _split_group_by_column(group_df, column, test_size, rng):
+    train_parts, test_parts = [], []
+    for _, column_df in group_df.groupby(column):
+        train_groups, test_groups = _split_subclass_by_adduct_distribution(column_df, test_size, rng)
+        train_parts.extend(train_groups)
+        test_parts.extend(test_groups)
+    return train_parts, test_parts
+
+
+def train_test_split_custom(
+    database_file,
+    test_size=0.2,
+    random_state=26,
+    use_metlin=True,
+):
+    db = Database(database_file)
+    query = "SELECT smi, mass, z, ccs, name, superclass, class, subclass, adduct, tag FROM master_clean"
+    if not use_metlin:
+        query += " WHERE tag != 'METLIN'"
+
+    df = db.read_df(query)
+
+    for column in ("subclass", "class", "superclass"):
+        df[column] = df[column].str.replace(r" \(predicted\)$", "", regex=True)
+
+    rng = np.random.default_rng(random_state)
+
+    has_subclass = df["subclass"].notna()
+    has_class = df["class"].notna()
+    has_superclass = df["superclass"].notna()
+
+    subclass_tier = df[has_subclass]
+    class_tier = df[~has_subclass & has_class]
+    superclass_tier = df[~has_subclass & ~has_class & has_superclass]
+    unclassified_tier = df[~has_subclass & ~has_class & ~has_superclass]
+
+    train_parts, test_parts = [], []
+    for tier_df, column in ((subclass_tier, "subclass"), (class_tier, "class"), (superclass_tier, "superclass")):
+        tier_train, tier_test = _split_group_by_column(tier_df, column, test_size, rng)
+        train_parts.extend(tier_train)
+        test_parts.extend(tier_test)
+        print(f"{len(tier_df)} rows split by {column}")
+
+    train_parts.append(unclassified_tier)
+    print(f"{len(unclassified_tier)} rows with no superclass/class/subclass -- added to training only")
+
+    train_df = pd.concat(train_parts, ignore_index=True) if train_parts else pd.DataFrame(columns=df.columns)
+    test_df = pd.concat(test_parts, ignore_index=True) if test_parts else pd.DataFrame(columns=df.columns)
+
+    train_df.to_csv("train_data.csv", index=False)
+    test_df.to_csv("test_data.csv", index=False)
+
+    print(len(train_df), "train rows")
+    print(len(test_df), "test rows")
+
+
+# ============ Molecular Feature Calculation ============
+
+def calculate_base_features(smiles: str, ion_mass:float, adducts: list, adduct: str):
+    mol = Chem.MolFromSmiles(smiles)
+
+    mol = Chem.AddHs(mol)
+    molecular_weight = rdMolDescriptors.CalcExactMolWt(mol)
+    adduct_mass = ion_mass - molecular_weight
+
+    adduct_one_hot = [0] * (len(adducts) + 1)
+    adduct_index = adducts.index(adduct) if adduct in adducts else len(adducts)
+    adduct_one_hot[adduct_index] = 1
+
+    return np.array([molecular_weight, adduct_mass] + adduct_one_hot, dtype=float)
+
+
+def calculate_sparse_fingerprint(smiles: str) -> dict:
+    mol = Chem.MolFromSmiles(smiles)
+    mol = Chem.AddHs(mol)
+
+    # no fpSize -- atom environments keep their raw id instead of colliding into a folded bit
+    morgan_generator = rdFingerprintGenerator.GetMorganGenerator(radius=2, includeChirality=True)
+    sparse_fp = morgan_generator.GetSparseCountFingerprint(mol)
+    return dict(sparse_fp.GetNonzeroElements())
+
+
+def calculate_sparse_fingerprints(smiles_series) -> list:
+    return [calculate_sparse_fingerprint(smi) for smi in smiles_series]
+
+
+def to_rdkit_fingerprint(fp_dict: dict):
+    fp = DataStructs.ULongSparseIntVect(2 ** 64 - 1)
+    for env_id, count in fp_dict.items():
+        fp[env_id] = count
+    return fp
+
+
+# ============ Fingerprint Vocabulary + Vectorization ============
+
+def build_fingerprint_vocabulary(fp_dicts, min_molecule_count):
+    doc_freq = {}
+    for fp in fp_dicts:
+        for env_id in fp:
+            doc_freq[env_id] = doc_freq.get(env_id, 0) + 1
+
+    return sorted(env_id for env_id, count in doc_freq.items() if count >= min_molecule_count)
+
+
+def build_full_fingerprint_vocabulary(database_file):
+    db = Database(database_file)
+    unique_smiles = db.read_df("SELECT DISTINCT smi FROM master_clean")["smi"]
+    fp_dicts = calculate_sparse_fingerprints(unique_smiles)
+    return build_fingerprint_vocabulary(fp_dicts, min_molecule_count=1)
+
+
+def load_or_build_fingerprint_vocabulary(database_file, fp_vocab_file):
+    if os.path.exists(fp_vocab_file):
+        return joblib.load(fp_vocab_file)
+
+    fp_vocab = build_full_fingerprint_vocabulary(database_file)
+    joblib.dump(fp_vocab, fp_vocab_file)
+    return fp_vocab
+
+
+def build_fingerprint_index(fp_vocab):
+    return {env_id: column for column, env_id in enumerate(fp_vocab)}
+
+
+def vectorize_sparse_fp(fp_dict: dict, fp_index: dict) -> np.ndarray:
+    vector = np.zeros(len(fp_index), dtype=np.float32)
+    for env_id, count in fp_dict.items():
+        column = fp_index.get(env_id)
+        if column is not None:
+            vector[column] = count
+    return vector
+
+
+def vectorize_fingerprints_sparse(fp_dicts, fp_index) -> sp.csr_matrix:
+    indptr = [0]
+    indices = []
+    data = []
+    for fp in fp_dicts:
+        for env_id, count in fp.items():
+            column = fp_index.get(env_id)
+            if column is not None:
+                indices.append(column)
+                data.append(count)
+        indptr.append(len(indices))
+
+    return sp.csr_matrix((data, indices, indptr), shape=(len(fp_dicts), len(fp_index)), dtype=np.float32)
+
+
+def build_feature_matrix_sparse(base_features, fp_dicts, fp_index) -> sp.csr_matrix:
+    return sp.hstack([
+        np.array(base_features, dtype=np.float32),
+        vectorize_fingerprints_sparse(fp_dicts, fp_index),
+    ], format="csr")
+
+
+# ============ CCS Regression Dataset Featurization ============
+
+def featurize_ccs_dataset(df, adducts):
+    base_features, fp_dicts, ccs_values, metadata = [], [], [], []
+    for _, row in df.iterrows():
+        base = calculate_base_features(row["smi"], row["mass"], adducts, row["adduct"])
+        fp = calculate_sparse_fingerprint(row["smi"])
+        if base is None or fp is None:
+            continue
+
+        base_features.append(base)
+        fp_dicts.append(fp)
+        ccs_values.append(row["ccs"])
+        metadata.append((row["tag"], row["subclass"], row["adduct"], row["name"], row["smi"], row["z"]))
+
+    return base_features, fp_dicts, np.array(ccs_values, dtype=float), metadata
+
+
+# ============ Miscellaneous Utils ============
+
+def calculate_charge(adduct: str) -> int:
+    polarity = -1 if adduct[-1] == "-" else 1
+    charge = ""
+
+    for c in adduct[-2::-1]:
+        if c == "]":
+            break
+        charge = c + charge
+
+    if charge == "":
+        charge = 1
+
+    return int(charge) * polarity
+
+
+def desalt_and_mass(smiles: str):
+    mol = Chem.MolFromSmiles(smiles)
+    stripped_mol = SaltRemover().StripMol(mol)
+    desalted_smiles = Chem.MolToSmiles(stripped_mol)
+    desalted_mol = Chem.MolFromSmiles(desalted_smiles)
+    return desalted_smiles, rdMolDescriptors.CalcExactMolWt(desalted_mol)
